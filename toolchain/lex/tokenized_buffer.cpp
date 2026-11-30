@@ -485,7 +485,8 @@ enum class CommentCategory : uint8_t {
 static auto GetCommentCategory(llvm::StringRef source, int32_t comment_start)
     -> CommentCategory {
   if (comment_start + 2 >= static_cast<int32_t>(source.size()) ||
-      IsSpace(source[comment_start + 2])) {
+      IsSpace(source[comment_start + 2]) ||
+      source.substr(comment_start + 2).starts_with("\r\n")) {
     return CommentCategory::Ordinary;
   }
   if (source[comment_start + 2] == '@') {

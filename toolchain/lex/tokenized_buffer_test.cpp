@@ -1452,6 +1452,83 @@ TEST_F(LexerTest, InvalidCommentRunAtEof) {
   EXPECT_THAT(bare.GetCommentText(CommentIndex(1)), Eq("//"));
 }
 
+TEST_F(LexerTest, CommentsWithCrLf) {
+  // Empty `//` comment lines terminated by CR+LF (such as in
+  // `core/prelude.carbon` checked out on Windows) are valid ordinary comments
+  // and coalesce with adjacent comment lines.
+  auto& buffer = compile_helper_.GetTokenizedBuffer(
+      "// Header line 1\r\n"
+      "// Header line 2\r\n"
+      "//\r\n"
+      "//\r\n"
+      "// AUTOUPDATE\r\n"
+      "\r\n"
+      "package Core library \"prelude\";\r\n");
+  EXPECT_FALSE(buffer.has_errors());
+  ASSERT_THAT(buffer.comments_size(), Eq(1));
+  EXPECT_THAT(buffer.GetCommentText(CommentIndex(0)), Eq("// Header line 1\r\n"
+                                                         "// Header line 2\r\n"
+                                                         "//\r\n"
+                                                         "//\r\n"
+                                                         "// AUTOUPDATE\r\n"));
+
+  // Exercise the SIMD prefix-size boundary (`indent + 4 == 16` vs `17`) for
+  // `//\r\n` blocks, with enough trailing bytes to enter the 16-byte SIMD loop.
+  auto& indented = compile_helper_.GetTokenizedBuffer(
+      "            //\r\n"
+      "            //\r\n"
+      "             //\r\n"
+      "             //\r\n"
+      "var trailing_padding: i32 = 0;\r\n");
+  EXPECT_FALSE(indented.has_errors());
+  ASSERT_THAT(indented.comments_size(), Eq(1));
+  EXPECT_THAT(indented.GetCommentText(CommentIndex(0)),
+              Eq("//\r\n"
+                 "            //\r\n"
+                 "             //\r\n"
+                 "             //\r\n"));
+
+  // Directive comments also work with CR+LF line endings.
+  auto& directives = compile_helper_.GetTokenizedBuffer(
+      "//@include-in-dumps\r\n"
+      "//@dump-sem-ir-begin\r\n"
+      "var x: i32 = 0;\r\n"
+      "//@dump-sem-ir-end\r\n");
+  EXPECT_FALSE(directives.has_errors());
+  EXPECT_TRUE(directives.has_include_in_dumps());
+  EXPECT_TRUE(directives.has_dump_sem_ir_ranges());
+  ASSERT_THAT(directives.comments_size(), Eq(2));
+
+  // A valid `//\r\n` line ends an invalid comment run instead of being absorbed
+  // into it.
+  auto& after_invalid = compile_helper_.GetTokenizedBuffer(
+      "//!bad\r\n"
+      "//\r\n"
+      "var x: i32 = 0;\r\n");
+  EXPECT_TRUE(after_invalid.has_errors());
+  ASSERT_THAT(after_invalid.comments_size(), Eq(2));
+  EXPECT_THAT(after_invalid.GetCommentText(CommentIndex(0)), Eq("//!bad\r\n"));
+  EXPECT_THAT(after_invalid.GetCommentText(CommentIndex(1)), Eq("//\r\n"));
+
+  // A bare `\r` without `\n` after `//` is still invalid and must not be
+  // skipped by a preceding `//\r\n` comment block.
+  Testing::MockDiagnosticConsumer consumer;
+  EXPECT_CALL(consumer,
+              HandleDiagnostic(Testing::IsPointDiagnostic(
+                  Diagnostics::Kind::NoWhitespaceAfterCommentIntroducer,
+                  Diagnostics::Level::Error, 2, 3, _)));
+  auto& raw_cr_after_crlf = compile_helper_.GetTokenizedBuffer(
+      "//\r\n"
+      "//\rnot_crlf\n"
+      "var trailing_padding: i32 = 0;\n",
+      &consumer);
+  EXPECT_TRUE(raw_cr_after_crlf.has_errors());
+  ASSERT_THAT(raw_cr_after_crlf.comments_size(), Eq(2));
+  EXPECT_THAT(raw_cr_after_crlf.GetCommentText(CommentIndex(0)), Eq("//\r\n"));
+  EXPECT_THAT(raw_cr_after_crlf.GetCommentText(CommentIndex(1)),
+              Eq("//\rnot_crlf\n"));
+}
+
 TEST_F(LexerTest, DiagnosticWhitespace) {
   Testing::MockDiagnosticConsumer consumer;
   // The whitespace goes just past the `//`.

@@ -3013,7 +3013,7 @@ static auto ConvertEvalResultToConstantId(Context& context,
 // handling.
 template <typename InstT>
 static auto TryEvalTypedInst(EvalContext& eval_context, SemIR::InstId inst_id,
-                             SemIR::Inst inst) -> SemIR::ConstantId {
+                             const SemIR::Inst& inst_arg) -> SemIR::ConstantId {
   constexpr auto ConstantKind = InstT::Kind.constant_kind();
   if constexpr (ConstantKind == SemIR::InstConstantKind::Never) {
     return SemIR::ConstantId::NotConstant;
@@ -3023,6 +3023,7 @@ static auto TryEvalTypedInst(EvalContext& eval_context, SemIR::InstId inst_id,
   } else {
     // Build a constant instruction by replacing each non-constant operand with
     // its constant value.
+    SemIR::Inst inst = inst_arg;
     Phase phase = Phase::Concrete;
     if ((SemIR::Internal::HasTypeIdMember<InstT> &&
          !ReplaceTypeWithConstantValue(eval_context, inst_id, &inst, &phase)) ||
@@ -3103,7 +3104,7 @@ static auto TryEvalTypedInst(EvalContext& eval_context, SemIR::InstId inst_id,
 template <>
 auto TryEvalTypedInst<SemIR::ArrayIndex>(EvalContext& eval_context,
                                          SemIR::InstId /*inst_id*/,
-                                         SemIR::Inst inst)
+                                         const SemIR::Inst& inst)
     -> SemIR::ConstantId {
   return PerformArrayIndex(eval_context, inst.As<SemIR::ArrayIndex>());
 }
@@ -3113,7 +3114,8 @@ auto TryEvalTypedInst<SemIR::ArrayIndex>(EvalContext& eval_context,
 // will eventually want to perform control flow handling here.
 template <>
 auto TryEvalTypedInst<SemIR::Call>(EvalContext& eval_context,
-                                   SemIR::InstId inst_id, SemIR::Inst inst)
+                                   SemIR::InstId inst_id,
+                                   const SemIR::Inst& inst)
     -> SemIR::ConstantId {
   return MakeConstantForCall(eval_context, inst_id, inst.As<SemIR::Call>());
 }
@@ -3125,7 +3127,8 @@ auto TryEvalTypedInst<SemIR::Call>(EvalContext& eval_context,
 template <>
 auto TryEvalTypedInst<SemIR::TypeOf>(EvalContext& eval_context,
                                      SemIR::InstId /*inst_id*/,
-                                     SemIR::Inst inst) -> SemIR::ConstantId {
+                                     const SemIR::Inst& inst)
+    -> SemIR::ConstantId {
   auto region = eval_context.sem_ir().expr_regions().Get(
       inst.As<SemIR::TypeOf>().operand_region_id);
   return eval_context.types().GetConstantId(
@@ -3139,7 +3142,7 @@ auto TryEvalTypedInst<SemIR::TypeOf>(EvalContext& eval_context,
 template <>
 auto TryEvalTypedInst<SemIR::ImportRefLoaded>(EvalContext& /*eval_context*/,
                                               SemIR::InstId /*inst_id*/,
-                                              SemIR::Inst /*inst*/)
+                                              const SemIR::Inst& /*inst*/)
     -> SemIR::ConstantId {
   return SemIR::ConstantId::NotConstant;
 }
@@ -3149,7 +3152,7 @@ auto TryEvalTypedInst<SemIR::ImportRefLoaded>(EvalContext& /*eval_context*/,
 template <>
 auto TryEvalTypedInst<SemIR::SymbolicBinding>(EvalContext& eval_context,
                                               SemIR::InstId inst_id,
-                                              SemIR::Inst inst)
+                                              const SemIR::Inst& inst)
     -> SemIR::ConstantId {
   auto bind = inst.As<SemIR::SymbolicBinding>();
 
@@ -3176,7 +3179,8 @@ auto TryEvalTypedInst<SemIR::SymbolicBinding>(EvalContext& eval_context,
 
 template <>
 auto TryEvalTypedInst<SemIR::Temporary>(EvalContext& eval_context,
-                                        SemIR::InstId inst_id, SemIR::Inst inst)
+                                        SemIR::InstId inst_id,
+                                        const SemIR::Inst& inst)
     -> SemIR::ConstantId {
   auto temporary = inst.As<SemIR::Temporary>();
   temporary.storage_id = SemIR::InstId::None;
@@ -3350,7 +3354,8 @@ static auto AddRequirementEquivalent(
 template <>
 auto TryEvalTypedInst<SemIR::WhereExpr>(EvalContext& eval_context,
                                         SemIR::InstId where_inst_id,
-                                        SemIR::Inst inst) -> SemIR::ConstantId {
+                                        const SemIR::Inst& inst)
+    -> SemIR::ConstantId {
   auto typed_inst = inst.As<SemIR::WhereExpr>();
 
   Phase phase = Phase::Concrete;
@@ -3405,12 +3410,16 @@ auto TryEvalTypedInst<SemIR::WhereExpr>(EvalContext& eval_context,
 }
 
 // Implementation for `TryEvalInst`, wrapping `Context` with `EvalContext`.
+// `inst` (16 bytes) is passed by const reference rather than by value because
+// on Windows x64, structs > 8 bytes are passed indirectly via a
+// caller-allocated stack temporary that Clang frees before a
+// `[[clang::musttail]]` jump.
 static auto TryEvalInstInContext(EvalContext& eval_context,
-                                 SemIR::InstId inst_id, SemIR::Inst inst)
+                                 SemIR::InstId inst_id, const SemIR::Inst& inst)
     -> SemIR::ConstantId {
-  using EvalInstFn =
-      auto(EvalContext & eval_context, SemIR::InstId inst_id, SemIR::Inst inst)
-          ->SemIR::ConstantId;
+  using EvalInstFn = auto(EvalContext & eval_context, SemIR::InstId inst_id,
+                          const SemIR::Inst& inst)
+                         ->SemIR::ConstantId;
   static constexpr EvalInstFn* EvalInstFns[] = {
 #define CARBON_SEM_IR_INST_KIND(Kind) &TryEvalTypedInst<SemIR::Kind>,
 #include "toolchain/sem_ir/inst_kind.def"
@@ -3643,7 +3652,7 @@ static auto HandleExecResult(FunctionExecContext& eval_context,
 // be either the returned value or an error.
 template <typename InstT>
 static auto TryExecTypedInst(FunctionExecContext& eval_context,
-                             SemIR::InstId inst_id, SemIR::Inst inst)
+                             SemIR::InstId inst_id, const SemIR::Inst& inst)
     -> SemIR::ConstantId {
   if constexpr (InstT::Kind.expr_category() ==
                 SemIR::InstExprCategory(SemIR::ExprCategory::NotExpr)) {
@@ -3667,7 +3676,8 @@ static auto TryExecTypedInst(FunctionExecContext& eval_context,
 
 template <>
 auto TryExecTypedInst<SemIR::BlockArg>(FunctionExecContext& eval_context,
-                                       SemIR::InstId inst_id, SemIR::Inst inst)
+                                       SemIR::InstId inst_id,
+                                       const SemIR::Inst& inst)
     -> SemIR::ConstantId {
   auto block_arg = inst.As<SemIR::BlockArg>();
   CARBON_CHECK(
@@ -3681,7 +3691,8 @@ auto TryExecTypedInst<SemIR::BlockArg>(FunctionExecContext& eval_context,
 template <>
 auto TryExecTypedInst<SemIR::Branch>(FunctionExecContext& eval_context,
                                      SemIR::InstId /*inst_id*/,
-                                     SemIR::Inst inst) -> SemIR::ConstantId {
+                                     const SemIR::Inst& inst)
+    -> SemIR::ConstantId {
   auto branch = inst.As<SemIR::Branch>();
   eval_context.BranchTo(branch.target_id);
   return SemIR::ConstantId::None;
@@ -3690,7 +3701,8 @@ auto TryExecTypedInst<SemIR::Branch>(FunctionExecContext& eval_context,
 template <>
 auto TryExecTypedInst<SemIR::BranchIf>(FunctionExecContext& eval_context,
                                        SemIR::InstId /*inst_id*/,
-                                       SemIR::Inst inst) -> SemIR::ConstantId {
+                                       const SemIR::Inst& inst)
+    -> SemIR::ConstantId {
   auto branch_if = inst.As<SemIR::BranchIf>();
   auto cond_id = CheckConcreteValue(eval_context, branch_if.cond_id);
   if (cond_id == SemIR::ErrorInst::InstId) {
@@ -3706,7 +3718,7 @@ auto TryExecTypedInst<SemIR::BranchIf>(FunctionExecContext& eval_context,
 template <>
 auto TryExecTypedInst<SemIR::BranchWithArg>(FunctionExecContext& eval_context,
                                             SemIR::InstId /*inst_id*/,
-                                            SemIR::Inst inst)
+                                            const SemIR::Inst& inst)
     -> SemIR::ConstantId {
   auto branch = inst.As<SemIR::BranchWithArg>();
   eval_context.SetCurrentBlockArgValue(
@@ -3719,7 +3731,7 @@ auto TryExecTypedInst<SemIR::BranchWithArg>(FunctionExecContext& eval_context,
 template <>
 auto TryExecTypedInst<SemIR::Return>(FunctionExecContext& eval_context,
                                      SemIR::InstId /*inst_id*/,
-                                     SemIR::Inst /*inst*/)
+                                     const SemIR::Inst& /*inst*/)
     -> SemIR::ConstantId {
   return MakeEmptyTupleResult(eval_context);
 }
@@ -3727,7 +3739,7 @@ auto TryExecTypedInst<SemIR::Return>(FunctionExecContext& eval_context,
 template <>
 auto TryExecTypedInst<SemIR::ReturnExpr>(FunctionExecContext& eval_context,
                                          SemIR::InstId /*inst_id*/,
-                                         SemIR::Inst inst)
+                                         const SemIR::Inst& inst)
     -> SemIR::ConstantId {
   auto return_expr = inst.As<SemIR::ReturnExpr>();
   return eval_context.GetConstantValue(return_expr.expr_id);
@@ -3736,7 +3748,7 @@ auto TryExecTypedInst<SemIR::ReturnExpr>(FunctionExecContext& eval_context,
 template <>
 auto TryExecTypedInst<SemIR::ReturnSlot>(FunctionExecContext& eval_context,
                                          SemIR::InstId inst_id,
-                                         SemIR::Inst inst)
+                                         const SemIR::Inst& inst)
     -> SemIR::ConstantId {
   auto return_slot = inst.As<SemIR::ReturnSlot>();
   // In the case where the function's return type is not in-place, the return
@@ -3754,7 +3766,7 @@ auto TryExecTypedInst<SemIR::ReturnSlot>(FunctionExecContext& eval_context,
 template <>
 auto TryExecTypedInst<SemIR::SpliceBlock>(FunctionExecContext& eval_context,
                                           SemIR::InstId inst_id,
-                                          SemIR::Inst inst)
+                                          const SemIR::Inst& inst)
     -> SemIR::ConstantId {
   auto splice_block = inst.As<SemIR::SpliceBlock>();
   // Once the spliced block finishes, the value of its result is copied to the
@@ -3766,7 +3778,7 @@ auto TryExecTypedInst<SemIR::SpliceBlock>(FunctionExecContext& eval_context,
 // Executes the introduction of a parameter into the local scope. Copies the
 // argument supplied by the caller for the parameter into the locals map.
 static auto TryExecTypedParam(FunctionExecContext& eval_context,
-                              SemIR::InstId inst_id, SemIR::Inst inst)
+                              SemIR::InstId inst_id, const SemIR::Inst& inst)
     -> SemIR::ConstantId {
   auto param = inst.As<SemIR::AnyParam>();
   CARBON_CHECK(static_cast<size_t>(param.index.index) <
@@ -3779,7 +3791,8 @@ static auto TryExecTypedParam(FunctionExecContext& eval_context,
 
 template <>
 auto TryExecTypedInst<SemIR::OutParam>(FunctionExecContext& eval_context,
-                                       SemIR::InstId inst_id, SemIR::Inst inst)
+                                       SemIR::InstId inst_id,
+                                       const SemIR::Inst& inst)
     -> SemIR::ConstantId {
   auto param = inst.As<SemIR::OutParam>();
   if (static_cast<size_t>(param.index.index) >= eval_context.args().size()) {
@@ -3817,7 +3830,8 @@ auto TryExecTypedInst<SemIR::OutParam>(FunctionExecContext& eval_context,
 
 template <>
 auto TryExecTypedInst<SemIR::RefParam>(FunctionExecContext& eval_context,
-                                       SemIR::InstId inst_id, SemIR::Inst inst)
+                                       SemIR::InstId inst_id,
+                                       const SemIR::Inst& inst)
     -> SemIR::ConstantId {
   return TryExecTypedParam(eval_context, inst_id, inst);
 }
@@ -3825,7 +3839,7 @@ auto TryExecTypedInst<SemIR::RefParam>(FunctionExecContext& eval_context,
 template <>
 auto TryExecTypedInst<SemIR::ValueParam>(FunctionExecContext& eval_context,
                                          SemIR::InstId inst_id,
-                                         SemIR::Inst inst)
+                                         const SemIR::Inst& inst)
     -> SemIR::ConstantId {
   return TryExecTypedParam(eval_context, inst_id, inst);
 }
@@ -3833,7 +3847,7 @@ auto TryExecTypedInst<SemIR::ValueParam>(FunctionExecContext& eval_context,
 template <>
 auto TryExecTypedInst<SemIR::WrapperBinding>(FunctionExecContext& eval_context,
                                              SemIR::InstId inst_id,
-                                             SemIR::Inst inst)
+                                             const SemIR::Inst& inst)
     -> SemIR::ConstantId {
   auto value_binding = inst.As<SemIR::WrapperBinding>();
   auto local_value_id = eval_context.GetConstantValue(value_binding.value_id);
@@ -3841,11 +3855,13 @@ auto TryExecTypedInst<SemIR::WrapperBinding>(FunctionExecContext& eval_context,
   return SemIR::ConstantId::None;
 }
 
+// `inst` (16 bytes) is passed by const reference rather than by value for the
+// same Windows x64 `[[clang::musttail]]` reason as `TryEvalInstInContext`.
 static auto TryExecInst(FunctionExecContext& eval_context,
-                        SemIR::InstId inst_id, SemIR::Inst inst)
+                        SemIR::InstId inst_id, const SemIR::Inst& inst)
     -> SemIR::ConstantId {
   using ExecInstFn = auto(FunctionExecContext & eval_context,
-                          SemIR::InstId inst_id, SemIR::Inst inst)
+                          SemIR::InstId inst_id, const SemIR::Inst& inst)
                          ->SemIR::ConstantId;
   static constexpr ExecInstFn* ExecInstFns[] = {
 #define CARBON_SEM_IR_INST_KIND(Kind) &TryExecTypedInst<SemIR::Kind>,

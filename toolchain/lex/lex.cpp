@@ -821,20 +821,31 @@ auto Lexer::ScanIdentifier(llvm::StringRef source_text, ssize_t position) const
 // build efficient dispatch tables out of them. All of them end by doing a
 // must-tail return call to this routine. It handles continuing the dispatch
 // chain.
+//
+// `source_text` is passed unpacked as `(source_data, source_size)` rather than
+// by value as `llvm::StringRef` (16 bytes). On Windows x64, structs larger than
+// 8 bytes are passed indirectly via a caller-allocated stack temporary, and
+// Clang lowers `[[clang::musttail]]` calls by passing a pointer to a local
+// stack slot that is freed before the tail jump. Passing scalar pointer and
+// integer arguments keeps every parameter in registers across all ABIs.
 CARBON_PRESERVE_NONE static auto DispatchNext(Lexer& lexer,
-                                              llvm::StringRef source_text,
+                                              const char* source_data,
+                                              ssize_t source_size,
                                               ssize_t position) -> void;
 
 using DispatchFunctionT = decltype(DispatchNext);
 using DispatchTableT = std::array<DispatchFunctionT*, 256>;
 
 CARBON_PRESERVE_NONE static auto DispatchLexError(Lexer& lexer,
-                                                  llvm::StringRef source_text,
+                                                  const char* source_data,
+                                                  ssize_t source_size,
                                                   ssize_t position) -> void {
+  llvm::StringRef source_text(source_data, source_size);
   Lexer::LexResult result = lexer.LexError(source_text, position);
   CARBON_CHECK(result, "Failed to form a token!");
   // NOLINTNEXTLINE(readability-avoid-return-with-void-value): For musttail.
-  [[clang::musttail]] return DispatchNext(lexer, source_text, position);
+  [[clang::musttail]] return DispatchNext(lexer, source_data, source_size,
+                                          position);
 }
 
 // Define a set of dispatch functions that simply forward to a method that
@@ -842,13 +853,17 @@ CARBON_PRESERVE_NONE static auto DispatchLexError(Lexer& lexer,
 // handler; otherwise they continue dispatching the next token.
 #define CARBON_DISPATCH_LEX_TOKEN(LexMethod)                                   \
   CARBON_PRESERVE_NONE static auto Dispatch##LexMethod(                        \
-      Lexer& lexer, llvm::StringRef source_text, ssize_t position) -> void {   \
+      Lexer& lexer, const char* source_data, ssize_t source_size,              \
+      ssize_t position) -> void {                                              \
+    llvm::StringRef source_text(source_data, source_size);                     \
     if (LLVM_LIKELY(lexer.LexMethod(source_text, position))) {                 \
       /* NOLINTNEXTLINE(readability-avoid-return-with-void-value) */           \
-      [[clang::musttail]] return DispatchNext(lexer, source_text, position);   \
+      [[clang::musttail]] return DispatchNext(lexer, source_data, source_size, \
+                                              position);                       \
     }                                                                          \
     /* NOLINTNEXTLINE(readability-avoid-return-with-void-value) */             \
-    [[clang::musttail]] return DispatchLexError(lexer, source_text, position); \
+    [[clang::musttail]] return DispatchLexError(lexer, source_data,            \
+                                                source_size, position);        \
   }
 CARBON_DISPATCH_LEX_TOKEN(LexNumericLiteral)
 CARBON_DISPATCH_LEX_TOKEN(LexStringLiteral)
@@ -877,7 +892,9 @@ static constexpr auto StartsWithSizedTypeLiteralPrefix(
 // for `r`, `i`, `u`, and `f` also fall back to this one when their special
 // case doesn't apply.
 CARBON_PRESERVE_NONE static auto DispatchLexKeywordOrIdentifier(
-    Lexer& lexer, llvm::StringRef source_text, ssize_t position) -> void {
+    Lexer& lexer, const char* source_data, ssize_t source_size,
+    ssize_t position) -> void {
+  llvm::StringRef source_text(source_data, source_size);
   CARBON_DCHECK(
       IsIdStartByteTable[static_cast<unsigned char>(source_text[position])]);
   int32_t byte_offset = position;
@@ -886,26 +903,30 @@ CARBON_PRESERVE_NONE static auto DispatchLexKeywordOrIdentifier(
   position += identifier_text.size();
   lexer.LexKeywordOrIdentifierToken(identifier_text, byte_offset);
   // NOLINTNEXTLINE(readability-avoid-return-with-void-value): For musttail.
-  [[clang::musttail]] return DispatchNext(lexer, source_text, position);
+  [[clang::musttail]] return DispatchNext(lexer, source_data, source_size,
+                                          position);
 }
 
 // Lexes a word starting with `r`. When `r#` is followed by an identifier start
 // byte, this is a raw identifier like `r#for`. Otherwise, it's a keyword or
 // identifier like `return` or `r`.
 CARBON_PRESERVE_NONE static auto DispatchLexRawIdentifierOrKeywordOrIdentifier(
-    Lexer& lexer, llvm::StringRef source_text, ssize_t position) -> void {
+    Lexer& lexer, const char* source_data, ssize_t source_size,
+    ssize_t position) -> void {
+  llvm::StringRef source_text(source_data, source_size);
   CARBON_DCHECK(source_text[position] == 'r');
-  if (LLVM_UNLIKELY(position + 2 < static_cast<ssize_t>(source_text.size()) &&
+  if (LLVM_UNLIKELY(position + 2 < source_size &&
                     source_text[position + 1] == '#' &&
                     IsIdStartByteTable[static_cast<unsigned char>(
                         source_text[position + 2])])) {
     lexer.LexRawIdentifierToken(source_text, position);
     // NOLINTNEXTLINE(readability-avoid-return-with-void-value): For musttail.
-    [[clang::musttail]] return DispatchNext(lexer, source_text, position);
+    [[clang::musttail]] return DispatchNext(lexer, source_data, source_size,
+                                            position);
   }
   // NOLINTNEXTLINE(readability-avoid-return-with-void-value): For musttail.
-  [[clang::musttail]] return DispatchLexKeywordOrIdentifier(lexer, source_text,
-                                                            position);
+  [[clang::musttail]] return DispatchLexKeywordOrIdentifier(
+      lexer, source_data, source_size, position);
 }
 
 // The out-of-line fallback for a word starting with `[iuf][1-9]` that
@@ -918,13 +939,15 @@ CARBON_PRESERVE_NONE static auto DispatchLexRawIdentifierOrKeywordOrIdentifier(
 // dispatcher, the compiler emits that prologue on entry, adding it to the
 // dispatcher's common path of keywords and identifiers like `if` and `fn`.
 CARBON_PRESERVE_NONE static auto DispatchLexFallbackTypeLiteralOrIdentifier(
-    Lexer& lexer, llvm::StringRef source_text, ssize_t position) -> void {
+    Lexer& lexer, const char* source_data, ssize_t source_size,
+    ssize_t position) -> void {
+  llvm::StringRef source_text(source_data, source_size);
   llvm::StringRef word = lexer.ScanIdentifier(source_text, position);
   if (!lexer.LexWordAsTypeLiteralToken(word, position)) {
     lexer.LexIdentifierToken(word, position);
   }
   // NOLINTNEXTLINE(readability-avoid-return-with-void-value): For musttail.
-  [[clang::musttail]] return DispatchNext(lexer, source_text,
+  [[clang::musttail]] return DispatchNext(lexer, source_data, source_size,
                                           position + word.size());
 }
 
@@ -935,18 +958,19 @@ CARBON_PRESERVE_NONE static auto DispatchLexFallbackTypeLiteralOrIdentifier(
 // identifier like `if` or `fn`.
 template <TokenKind::RawEnumType Kind>
 CARBON_PRESERVE_NONE static auto DispatchLexTypeLiteralOrKeywordOrIdentifier(
-    Lexer& lexer, llvm::StringRef source_text, ssize_t position) -> void {
-  const ssize_t size = source_text.size();
-  const char* ptr = source_text.data() + position;
-  if (LLVM_LIKELY(position + 1 >= size || ptr[1] < '1' || ptr[1] > '9')) {
+    Lexer& lexer, const char* source_data, ssize_t source_size,
+    ssize_t position) -> void {
+  const char* ptr = source_data + position;
+  if (LLVM_LIKELY(position + 1 >= source_size || ptr[1] < '1' ||
+                  ptr[1] > '9')) {
     // NOLINTNEXTLINE(readability-avoid-return-with-void-value): For musttail.
     [[clang::musttail]] return DispatchLexKeywordOrIdentifier(
-        lexer, source_text, position);
+        lexer, source_data, source_size, position);
   }
 
   // Lex a width of up to three digits inline when the bytes it could span,
   // through the byte after it at `ptr[4]`, are in bounds.
-  if (LLVM_LIKELY(position + 4 < size)) {
+  if (LLVM_LIKELY(position + 4 < source_size)) {
     int32_t width = ptr[1] - '0';
     ssize_t end = 2;
     for (; end < 4 && IsDecimalDigit(ptr[end]); ++end) {
@@ -957,23 +981,25 @@ CARBON_PRESERVE_NONE static auto DispatchLexTypeLiteralOrKeywordOrIdentifier(
                                 IntId::MakeRaw(width).AsTokenPayload(),
                                 position);
       // NOLINTNEXTLINE(readability-avoid-return-with-void-value): For musttail.
-      [[clang::musttail]] return DispatchNext(lexer, source_text,
+      [[clang::musttail]] return DispatchNext(lexer, source_data, source_size,
                                               position + end);
     }
   }
   // NOLINTNEXTLINE(readability-avoid-return-with-void-value): For musttail.
   [[clang::musttail]] return DispatchLexFallbackTypeLiteralOrIdentifier(
-      lexer, source_text, position);
+      lexer, source_data, source_size, position);
 }
 
 // Lexes a word starting with `$` as a positional parameter like `$0`, or as an
 // error token if it isn't a valid one.
 CARBON_PRESERVE_NONE static auto DispatchLexDollarIntLiteral(
-    Lexer& lexer, llvm::StringRef source_text, ssize_t position) -> void {
+    Lexer& lexer, const char* source_data, ssize_t source_size,
+    ssize_t position) -> void {
+  llvm::StringRef source_text(source_data, source_size);
   llvm::StringRef word = lexer.ScanIdentifier(source_text, position);
   lexer.LexWordAsDollarIntLiteralToken(word, position);
   // NOLINTNEXTLINE(readability-avoid-return-with-void-value): For musttail.
-  [[clang::musttail]] return DispatchNext(lexer, source_text,
+  [[clang::musttail]] return DispatchNext(lexer, source_data, source_size,
                                           position + word.size());
 }
 
@@ -981,20 +1007,27 @@ CARBON_PRESERVE_NONE static auto DispatchLexDollarIntLiteral(
 #define CARBON_DISPATCH_LEX_SYMBOL_TOKEN(LexMethod)                           \
   template <TokenKind::RawEnumType Kind>                                      \
   CARBON_PRESERVE_NONE static auto Dispatch##LexMethod##SymbolToken(          \
-      Lexer& lexer, llvm::StringRef source_text, ssize_t position) -> void {  \
+      Lexer& lexer, const char* source_data, ssize_t source_size,             \
+      ssize_t position) -> void {                                             \
+    llvm::StringRef source_text(source_data, source_size);                    \
     Lexer::LexResult result = lexer.LexMethod##SymbolToken(                   \
         source_text, TokenKind::Make(Kind), position);                        \
     CARBON_CHECK(result, "Failed to form a token!");                          \
     /* NOLINTNEXTLINE(readability-avoid-return-with-void-value): musttail. */ \
-    [[clang::musttail]] return DispatchNext(lexer, source_text, position);    \
+    [[clang::musttail]] return DispatchNext(lexer, source_data, source_size,  \
+                                            position);                        \
   }
 CARBON_DISPATCH_LEX_SYMBOL_TOKEN(LexOneChar)
 CARBON_DISPATCH_LEX_SYMBOL_TOKEN(LexOpening)
 CARBON_DISPATCH_LEX_SYMBOL_TOKEN(LexClosing)
 
 template <char FirstChar>
-CARBON_PRESERVE_NONE static auto DispatchLexSymbolToken(
-    Lexer& lexer, llvm::StringRef source_text, ssize_t position) -> void {
+CARBON_PRESERVE_NONE static auto DispatchLexSymbolToken(Lexer& lexer,
+                                                        const char* source_data,
+                                                        ssize_t source_size,
+                                                        ssize_t position)
+    -> void {
+  llvm::StringRef source_text(source_data, source_size);
   CARBON_DCHECK(source_text[position] == FirstChar);
   llvm::StringRef tail = source_text.substr(position + 1);
 #define CARBON_SYMBOL_TOKEN(Name, Spelling)                                    \
@@ -1003,7 +1036,7 @@ CARBON_PRESERVE_NONE static auto DispatchLexSymbolToken(
       lexer.LexToken(TokenKind::Name, position);                               \
       /* NOLINTNEXTLINE(readability-avoid-return-with-void-value): musttail */ \
       [[clang::musttail]] return DispatchNext(                                 \
-          lexer, source_text, position + (sizeof(Spelling) - 1));              \
+          lexer, source_data, source_size, position + (sizeof(Spelling) - 1)); \
     }                                                                          \
   }
 #define CARBON_ONE_CHAR_SYMBOL_TOKEN(TokenName, Spelling)
@@ -1011,23 +1044,29 @@ CARBON_PRESERVE_NONE static auto DispatchLexSymbolToken(
 #define CARBON_CLOSING_GROUP_SYMBOL_TOKEN(TokenName, Spelling, OpeningName)
 #include "toolchain/lex/token_kind.def"
   // NOLINTNEXTLINE(readability-avoid-return-with-void-value): For musttail.
-  [[clang::musttail]] return DispatchLexError(lexer, source_text, position);
+  [[clang::musttail]] return DispatchLexError(lexer, source_data, source_size,
+                                              position);
 }
 
 // Define a set of non-token dispatch functions that handle things like
 // whitespace and comments.
 #define CARBON_DISPATCH_LEX_NON_TOKEN(LexMethod)                             \
   CARBON_PRESERVE_NONE static auto Dispatch##LexMethod(                      \
-      Lexer& lexer, llvm::StringRef source_text, ssize_t position) -> void { \
+      Lexer& lexer, const char* source_data, ssize_t source_size,            \
+      ssize_t position) -> void {                                            \
+    llvm::StringRef source_text(source_data, source_size);                   \
     lexer.LexMethod(source_text, position);                                  \
-    [[clang::musttail]] return DispatchNext(lexer, source_text, position);   \
+    [[clang::musttail]] return DispatchNext(lexer, source_data, source_size, \
+                                            position);                       \
   }
 CARBON_DISPATCH_LEX_NON_TOKEN(LexHorizontalWhitespace)
 CARBON_DISPATCH_LEX_NON_TOKEN(LexVerticalWhitespace)
 CARBON_DISPATCH_LEX_NON_TOKEN(LexCR)
 
 CARBON_PRESERVE_NONE static auto DispatchLexCommentOrSlash(
-    Lexer& lexer, llvm::StringRef source_text, ssize_t position) -> void {
+    Lexer& lexer, const char* source_data, ssize_t source_size,
+    ssize_t position) -> void {
+  llvm::StringRef source_text(source_data, source_size);
   CARBON_DCHECK(source_text[position] == '/');
 
   // Both comments and slash symbols start with a `/`. We disambiguate with a
@@ -1035,16 +1074,17 @@ CARBON_PRESERVE_NONE static auto DispatchLexCommentOrSlash(
   // a comment start. If it isn't, then we lex as a slash. We also optimize
   // for the comment case as we expect that to be much more important for
   // overall lexer performance.
-  if (LLVM_LIKELY(position + 1 < static_cast<ssize_t>(source_text.size()) &&
+  if (LLVM_LIKELY(position + 1 < source_size &&
                   source_text[position + 1] == '/')) {
     lexer.LexComment(source_text, position);
     // NOLINTNEXTLINE(readability-avoid-return-with-void-value): For musttail.
-    [[clang::musttail]] return DispatchNext(lexer, source_text, position);
+    [[clang::musttail]] return DispatchNext(lexer, source_data, source_size,
+                                            position);
   }
 
   // NOLINTNEXTLINE(readability-avoid-return-with-void-value): For musttail.
-  [[clang::musttail]] return DispatchLexSymbolToken<'/'>(lexer, source_text,
-                                                         position);
+  [[clang::musttail]] return DispatchLexSymbolToken<'/'>(lexer, source_data,
+                                                         source_size, position);
 }
 
 // Build a table of function pointers that we can use to dispatch to the
@@ -1153,8 +1193,10 @@ static constexpr auto MakeDispatchTable() -> DispatchTableT {
 static constexpr DispatchTableT DispatchTable = MakeDispatchTable();
 
 CARBON_PRESERVE_NONE static auto DispatchFileEnd(Lexer& lexer,
-                                                 llvm::StringRef source_text,
+                                                 const char* source_data,
+                                                 ssize_t source_size,
                                                  ssize_t position) -> void {
+  llvm::StringRef source_text(source_data, source_size);
   if (lexer.has_dump_sem_ir_ranges()) {
     // Incomplete ranges will use the next token for their end; we want that to
     // be `FileEnd` in this case, so check before adding `FileEnd`. The argument
@@ -1171,20 +1213,22 @@ CARBON_PRESERVE_NONE static auto DispatchFileEnd(Lexer& lexer,
 }
 
 CARBON_PRESERVE_NONE static auto DispatchNext(Lexer& lexer,
-                                              llvm::StringRef source_text,
+                                              const char* source_data,
+                                              ssize_t source_size,
                                               ssize_t position) -> void {
-  if (LLVM_LIKELY(position < static_cast<ssize_t>(source_text.size()))) {
+  if (LLVM_LIKELY(position < source_size)) {
     // The common case is to tail recurse based on the next character. Note
     // that because this is a must-tail return, this cannot fail to tail-call
     // and will not grow the stack. This is in essence a loop with dynamic
     // tail dispatch to the next stage of the loop.
     // NOLINTNEXTLINE(readability-avoid-return-with-void-value): For musttail.
     [[clang::musttail]] return DispatchTable[static_cast<unsigned char>(
-        source_text[position])](lexer, source_text, position);
+        source_data[position])](lexer, source_data, source_size, position);
   }
 
   // NOLINTNEXTLINE(readability-avoid-return-with-void-value): For musttail.
-  [[clang::musttail]] return DispatchFileEnd(lexer, source_text, position);
+  [[clang::musttail]] return DispatchFileEnd(lexer, source_data, source_size,
+                                             position);
 }
 
 // Estimate an upper bound on the number of identifiers we will need to lex.
@@ -1249,7 +1293,8 @@ auto Lexer::Lex() && -> TokenizedBuffer {
 
   // Manually enter the dispatch loop. This call will tail-recurse through the
   // dispatch table until everything from source_text is consumed.
-  DispatchNext(*this, source_text, position);
+  DispatchNext(*this, source_text.data(),
+               static_cast<ssize_t>(source_text.size()), position);
 
   Finalize();
 
@@ -1579,46 +1624,63 @@ auto Lexer::LexComment(llvm::StringRef source_text, ssize_t& position) -> void {
 
   // Check whether the `//` introducer is followed by something valid.
   bool is_valid_after_slashes = true;
+  ssize_t separator_size = 1;
   if (position + 2 < static_cast<ssize_t>(source_text.size()) &&
       LLVM_UNLIKELY(!IsSpace(source_text[position + 2]))) {
-    llvm::StringRef comment_text = source_text.substr(position);
-    // The `//@...` directives are tooling markers that are only meaningful as
-    // full-line comments, so we only recognize them when not trailing.
-    if (!is_trailing) {
-      // A directive is also recorded as a comment: the tokens and comments
-      // together reconstruct the source, so tooling such as the formatter
-      // would otherwise silently drop the directive line. Despite being on a
-      // cold path, calls below force inlining to keep fast-path register
-      // allocation efficient.
-      auto add_directive_comment_line = [&] {
-        buffer_.AddComment(line_info.indent, comment_start,
-                           buffer_.line_infos_.Get(next_line()).start,
-                           /*is_trailing=*/false);
-        AdvanceToLine(source_text, position, next_line());
-      };
-      if (comment_text.starts_with("//@include-in-dumps\n")) {
-        buffer_.has_include_in_dumps_ = true;
-        [[clang::always_inline]] add_directive_comment_line();
-        return;
+    if (source_text[position + 2] == '\r' &&
+        position + 3 < static_cast<ssize_t>(source_text.size()) &&
+        source_text[position + 3] == '\n') {
+      // Empty comment line ending in CR+LF (`//\r\n`). Include both `\r` and
+      // `\n` in the block-skipping prefix so a following `//\r` without `\n`
+      // does not match as a valid comment.
+      separator_size = 2;
+    } else {
+      llvm::StringRef comment_text = source_text.substr(position);
+      // The `//@...` directives are tooling markers that are only meaningful as
+      // full-line comments, so we only recognize them when not trailing.
+      if (!is_trailing) {
+        // A directive is also recorded as a comment: the tokens and comments
+        // together reconstruct the source, so tooling such as the formatter
+        // would otherwise silently drop the directive line. Despite being on a
+        // cold path, calls below force inlining to keep fast-path register
+        // allocation efficient.
+        auto add_directive_comment_line = [&] {
+          buffer_.AddComment(line_info.indent, comment_start,
+                             buffer_.line_infos_.Get(next_line()).start,
+                             /*is_trailing=*/false);
+          AdvanceToLine(source_text, position, next_line());
+        };
+        auto is_directive_line = [&](llvm::StringLiteral directive) {
+          if (!comment_text.starts_with(directive)) {
+            return false;
+          }
+          llvm::StringRef rest = comment_text.drop_front(directive.size());
+          return rest.starts_with("\n") || rest.starts_with("\r\n");
+        };
+        if (is_directive_line("//@include-in-dumps")) {
+          buffer_.has_include_in_dumps_ = true;
+          [[clang::always_inline]] add_directive_comment_line();
+          return;
+        }
+        if (is_directive_line("//@dump-sem-ir-begin")) {
+          BeginDumpSemIRRange(comment_text.begin());
+          [[clang::always_inline]] add_directive_comment_line();
+          return;
+        }
+        if (is_directive_line("//@dump-sem-ir-end")) {
+          EndDumpSemIRRange(comment_text.begin());
+          [[clang::always_inline]] add_directive_comment_line();
+          return;
+        }
       }
-      if (comment_text.starts_with("//@dump-sem-ir-begin\n")) {
-        BeginDumpSemIRRange(comment_text.begin());
-        [[clang::always_inline]] add_directive_comment_line();
-        return;
-      }
-      if (comment_text.starts_with("//@dump-sem-ir-end\n")) {
-        EndDumpSemIRRange(comment_text.begin());
-        [[clang::always_inline]] add_directive_comment_line();
-        return;
-      }
-    }
-    CARBON_DIAGNOSTIC(NoWhitespaceAfterCommentIntroducer, Error,
-                      "whitespace is required after '//'");
-    emitter_.Emit(SourceLoc::Before(comment_text.begin() + 2),
-                  NoWhitespaceAfterCommentIntroducer);
+      CARBON_DIAGNOSTIC(NoWhitespaceAfterCommentIntroducer, Error,
+                        "whitespace is required after '//'");
+      emitter_.Emit(SourceLoc::Before(comment_text.begin() + 2),
+                    NoWhitespaceAfterCommentIntroducer);
 
-    // We use this to tweak the lexing of blocks below.
-    is_valid_after_slashes = false;
+      // We use this to tweak the lexing of blocks below.
+      is_valid_after_slashes = false;
+    }
   }
 
   // Skip over this line.
@@ -1654,10 +1716,10 @@ auto Lexer::LexComment(llvm::StringRef source_text, ssize_t& position) -> void {
   // its own.
   //
   // TODO: We should extend this to 32-byte SIMD on platforms with support.
-  constexpr int MaxIndent = 13;
   const int indent = line_info.indent;
   const ssize_t first_line_start = line_info.start;
-  ssize_t prefix_size = indent + (is_valid_after_slashes ? 3 : 2);
+  ssize_t prefix_size =
+      indent + (is_valid_after_slashes ? 2 + separator_size : 2);
   auto skip_to_next_line = [this, indent, &line_index, &position] {
     // We're guaranteed to have a line here even on a comment on the last line
     // as we ensure there is an empty line structure at the end of every file.
@@ -1666,9 +1728,14 @@ auto Lexer::LexComment(llvm::StringRef source_text, ssize_t& position) -> void {
     next_line_info.indent = indent;
     position = next_line_info.start;
   };
+#if CARBON_USE_SIMD
+  constexpr ssize_t MaxSimdPrefixSize = sizeof(SimdMaskT);
+#else
+  constexpr ssize_t MaxSimdPrefixSize = 0;
+#endif
   if (CARBON_USE_SIMD && is_valid_after_slashes &&
       position + 16 < static_cast<ssize_t>(source_text.size()) &&
-      indent <= MaxIndent) {
+      prefix_size <= MaxSimdPrefixSize) {
     // Load a mask based on the amount of text we want to compare.
     auto mask = PrefixMasks[prefix_size];
 #if __ARM_NEON
@@ -1755,9 +1822,13 @@ auto Lexer::LexComment(llvm::StringRef source_text, ssize_t& position) -> void {
 
       char after_slashes = source_text[position + prefix_size];
 
-      // Whitespace after the `//` makes this line a valid comment, so it
-      // doesn't continue the block.
-      if (IsSpace(after_slashes)) {
+      // Whitespace (or CR+LF) after the `//` makes this line a valid comment,
+      // so it doesn't continue the block.
+      if (IsSpace(after_slashes) ||
+          (after_slashes == '\r' &&
+           position + prefix_size + 1 <
+               static_cast<ssize_t>(source_text.size()) &&
+           source_text[position + prefix_size + 1] == '\n')) {
         return false;
       }
 
