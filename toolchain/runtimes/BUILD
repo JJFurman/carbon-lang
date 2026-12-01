@@ -115,7 +115,16 @@ configure_cmake_file(
             # Mixing translation units compiled with different versions of
             # libc++ is unsupported. Disable ABI tags to decrease symbol
             # lengths.
-            "#define _LIBCPP_NO_ABI_TAG",
+            #
+            # Upstream libc++'s `_LIBCPP_END_EXPLICIT_ABI_ANNOTATIONS` in
+            # `include/__configuration/namespace.h` unconditionally pushes
+            # `__abi_tag__` even when `_LIBCPP_NO_ABI_TAG` is defined, which
+            # conflicts with the `_LIBCPP_HIDE_FROM_ABI` forward declaration of
+            # `__get_c_locale()` in `include/__locale_dir/support/windows.h`
+            # when it is redeclared in `default/get_c_locale.h`.
+            "#ifndef _WIN32",
+            "# define _LIBCPP_NO_ABI_TAG",
+            "#endif",
         ]),
 
         # No forced ABI.
