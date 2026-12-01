@@ -10,6 +10,7 @@
 #include "common/growing_range.h"
 #include "common/raw_string_ostream.h"
 #include "common/vlog.h"
+#include "llvm/IR/GlobalObject.h"
 #include "llvm/IR/Metadata.h"
 #include "llvm/Transforms/Utils/ModuleUtils.h"
 #include "toolchain/lower/file_context.h"
@@ -90,10 +91,19 @@ auto Context::Finalize() && -> std::unique_ptr<llvm::Module> {
     }
   }
 
+  const llvm::Triple& triple = target_triple();
+  if (triple.isOSBinFormatCOFF()) {
+    // COFF requires weak and linkonce definitions to belong to a COMDAT group
+    // so the linker deduplicates them across translation units.
+    for (llvm::GlobalObject& obj : llvm_module_->global_objects()) {
+      if (!obj.isDeclaration() && !obj.hasComdat() && obj.hasName() &&
+          (obj.hasLinkOnceLinkage() || obj.hasWeakLinkage())) {
+        obj.setComdat(llvm_module_->getOrInsertComdat(obj.getName()));
+      }
+    }
+  }
+
   if (di_compile_unit_) {
-    const llvm::Triple& triple = llvm_module_->getTargetTriple().empty()
-                                     ? target_triple_
-                                     : llvm_module_->getTargetTriple();
     if (triple.isKnownWindowsMSVCEnvironment()) {
       CheckOrAddModuleFlag(*llvm_module_, llvm::Module::Warning, "CodeView", 1);
     } else {

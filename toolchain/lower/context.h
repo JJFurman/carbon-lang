@@ -120,6 +120,11 @@ class Context {
 
   auto llvm_context() -> llvm::LLVMContext& { return *llvm_context_; }
   auto llvm_module() -> llvm::Module& { return *llvm_module_; }
+  auto target_triple() const -> const llvm::Triple& {
+    return llvm_module_->getTargetTriple().empty()
+               ? target_triple_
+               : llvm_module_->getTargetTriple();
+  }
   auto file_system() -> llvm::IntrusiveRefCntPtr<llvm::vfs::FileSystem>& {
     return file_system_;
   }
