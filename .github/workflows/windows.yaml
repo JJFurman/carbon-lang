@@ -220,55 +220,124 @@ jobs:
           "@ | Set-Content -Path user.bazelrc -Encoding utf8
           bazelisk.exe info
 
-      - name: Build Carbon toolchain
+      - name: Build Carbon toolchain and standalone zip
         if: steps.filter.outputs.has_code == 'true'
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
           $PSNativeCommandUseErrorActionPreference = $true
-          bazelisk.exe build //toolchain:carbon //toolchain/install:carbon_cc_toolchain_config_for_install
+          bazelisk.exe build //toolchain/install:carbon_toolchain_zip //toolchain:carbon
 
-      - name: Run carbon-busybox --version
-        if: steps.filter.outputs.has_code == 'true'
-        # Use cmd so PowerShell does not consume the `--` argument separator.
-        shell: cmd
-        run: bazelisk.exe run //toolchain/install:carbon-busybox -- --version
-
-      - name: Run filesystem_test
+      - name: Run Windows unit and packaging tests
         if: steps.filter.outputs.has_code == 'true'
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
           $PSNativeCommandUseErrorActionPreference = $true
-          bazelisk.exe test //common:filesystem_test
+          bazelisk.exe test //common:filesystem_test //toolchain/install:carbon_toolchain_zip_test
 
-      - name: Build Carbon Hello World and Advent of Code Day 1 (.exe)
-        if: steps.filter.outputs.has_code == 'true'
-        # Use cmd so PowerShell does not consume the `--` argument separator.
-        shell: cmd
-        run: |
-          if not exist "%RUNNER_TEMP%\carbon-windows-artifacts" mkdir "%RUNNER_TEMP%\carbon-windows-artifacts"
-          bazelisk.exe run //toolchain:carbon -- build --output="%RUNNER_TEMP%\carbon-windows-artifacts\hello_carbon.exe" examples/hello_world.carbon || exit /b 1
-          bazelisk.exe run //toolchain:carbon -- build --output="%RUNNER_TEMP%\carbon-windows-artifacts\day1_part1.exe" examples/advent2024/day1_part1.carbon examples/advent2024/day1_common.carbon examples/advent2024/io_utils.carbon examples/advent2024/sort.carbon || exit /b 1
-
-      - name: Run compiled Carbon executables and stage artifacts
+      - name: Extract standalone toolchain zip and verify static CRT
         if: steps.filter.outputs.has_code == 'true'
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
           $PSNativeCommandUseErrorActionPreference = $true
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+
+          $zipRelPath = @(bazelisk.exe cquery --output=files //toolchain/install:carbon_toolchain_zip)[0].Trim()
+          $zipStageDir = Join-Path $env:RUNNER_TEMP 'carbon-toolchain-zip'
+          New-Item -ItemType Directory -Force -Path $zipStageDir | Out-Null
+          Copy-Item -Force $zipRelPath $zipStageDir
+          $zipPath = Join-Path $zipStageDir (Split-Path $zipRelPath -Leaf)
+          Write-Host "*** Built and staged toolchain zip: $zipPath"
+
+          $extractDir = Join-Path $env:RUNNER_TEMP 'carbon-extracted'
+          if (Test-Path $extractDir) {
+            Remove-Item -Recurse -Force $extractDir
+          }
+          New-Item -ItemType Directory -Force -Path $extractDir | Out-Null
+          [System.IO.Compression.ZipFile]::ExtractToDirectory($zipPath, $extractDir)
+
+          $toolchainDirs = @(Get-ChildItem -Path $extractDir -Directory)
+          if ($toolchainDirs.Count -ne 1) {
+            throw "Expected exactly one top-level directory in $zipPath, found $($toolchainDirs.Count)"
+          }
+          $toolchainRoot = $toolchainDirs[0].FullName
+          Write-Host "*** Extracted toolchain root: $toolchainRoot"
+
+          $carbonExe = Join-Path $toolchainRoot 'bin\carbon.exe'
+          $busyboxExe = Join-Path $toolchainRoot 'lib\carbon\carbon-busybox.exe'
+          $llvmReadobjExe = Join-Path $toolchainRoot 'lib\carbon\llvm\bin\llvm-readobj.exe'
+          $requiredPaths = @(
+            $carbonExe,
+            $busyboxExe,
+            $llvmReadobjExe,
+            (Join-Path $toolchainRoot 'lib\carbon\carbon_install.txt'),
+            (Join-Path $toolchainRoot 'lib\carbon\install_digest.txt'),
+            (Join-Path $toolchainRoot 'lib\carbon\core\prelude_manifest.txt'),
+            (Join-Path $toolchainRoot 'lib\carbon\core\core_library_manifest.txt'),
+            (Join-Path $toolchainRoot 'lib\carbon\llvm\bin\lld-link.exe'),
+            (Join-Path $toolchainRoot 'lib\carbon\llvm\bin\clang.exe')
+          )
+          foreach ($req in $requiredPaths) {
+            if (-not (Test-Path $req)) {
+              throw "Missing expected file in extracted toolchain: $req"
+            }
+          }
+
+          # Verify static MSVC CRT (/MT): neither carbon-busybox.exe nor
+          # bin/carbon.exe may import msvcp140.dll / vcruntime140*.dll.
+          foreach ($bin in @($busyboxExe, $carbonExe)) {
+            Write-Host "*** Checking COFF DLL imports of $bin"
+            $importsOut = & $llvmReadobjExe --coff-imports $bin
+            $dlls = @($importsOut | ForEach-Object {
+              if ($_ -match '^\s*Name:\s*(\S+\.dll)\s*$') { $Matches[1] }
+            } | Sort-Object -Unique)
+            Write-Host "Imported DLLs: $($dlls -join ', ')"
+            if ($dlls.Count -eq 0) {
+              throw "No imported DLLs parsed from llvm-readobj output for $bin"
+            }
+            $forbidden = @($dlls | Where-Object {
+              $_ -imatch '^(msvcp|vcruntime|concrt)\d*(_\d+)?\.dll$'
+            })
+            if ($forbidden.Count -gt 0) {
+              throw "$bin unexpectedly imports MSVC runtime DLL(s): $($forbidden -join ', ')"
+            }
+          }
+
+          Write-Host '*** Running extracted bin\carbon.exe --version'
+          & $carbonExe --version
+
+          Add-Content -Path $env:GITHUB_ENV -Value "CARBON_EXTRACTED_EXE=$carbonExe"
+
+      - name: Build and run Carbon programs with extracted toolchain
+        if: steps.filter.outputs.has_code == 'true'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $carbonExe = $env:CARBON_EXTRACTED_EXE
           $artifactsDir = Join-Path $env:RUNNER_TEMP 'carbon-windows-artifacts'
+          New-Item -ItemType Directory -Force -Path $artifactsDir | Out-Null
 
-          Write-Host '*** Running hello_carbon.exe'
           $helloExe = Join-Path $artifactsDir 'hello_carbon.exe'
+          Write-Host '*** Building hello_carbon.exe from extracted toolchain'
+          & $carbonExe build --output="$helloExe" examples/hello_world.carbon
+          Write-Host '*** Running hello_carbon.exe'
           $helloOut = (& $helloExe | Out-String).Trim()
           Write-Host "hello_carbon.exe output: $helloOut"
           if ($helloOut -ne 'Hello world!') {
             throw "Unexpected hello_carbon.exe output: '$helloOut'"
           }
 
-          Write-Host '*** Running day1_part1.exe'
           $day1Exe = Join-Path $artifactsDir 'day1_part1.exe'
+          Write-Host '*** Building day1_part1.exe from extracted toolchain'
+          & $carbonExe build --output="$day1Exe" `
+            examples/advent2024/day1_part1.carbon `
+            examples/advent2024/day1_common.carbon `
+            examples/advent2024/io_utils.carbon `
+            examples/advent2024/sort.carbon
+          Write-Host '*** Running day1_part1.exe'
           $sampleInput = @(
             '3   4',
             '4   3',
@@ -283,8 +352,59 @@ jobs:
             throw "Unexpected day1_part1.exe output: '$day1Out', expected '11'"
           }
 
-          $busyboxPath = @(bazelisk.exe cquery --output=files //toolchain/install:carbon-busybox)[0].Trim()
-          Copy-Item -Force $busyboxPath (Join-Path $artifactsDir 'carbon-busybox.exe')
+          # C++ interop smoke test: exercises bundled static libc++ (std::vector)
+          # and Windows SDK headers + kernel32.lib (GetCurrentProcessId,
+          # QueryPerformanceCounter).
+          $cppSmokeSrc = Join-Path $artifactsDir 'win_cpp_interop.carbon'
+          @'
+          import Core library "io";
+          import Cpp library "<vector>";
+          import Cpp inline '''
+          #include <cstdint>
+          #ifndef WIN32_LEAN_AND_MEAN
+          #define WIN32_LEAN_AND_MEAN
+          #endif
+          #ifndef NOMINMAX
+          #define NOMINMAX
+          #endif
+          #include <windows.h>
+
+          inline std::int64_t GetPerfCounter() {
+            LARGE_INTEGER counter{};
+            if (!::QueryPerformanceCounter(&counter)) {
+              return 0;
+            }
+            return counter.QuadPart;
+          }
+          ''';
+
+          fn Run() -> i32 {
+            var v: Cpp.std.vector(i32) = Cpp.std.vector(i32).vector();
+            v.push_back(10);
+            v.push_back(20);
+            v.push_back(12);
+            let sum: i32 = v[0] + v[1] + v[2];
+            let count: u64 = v.size() as u64;
+            let pid: u32 = Cpp.GetCurrentProcessId() as u32;
+            let qpc: i64 = Cpp.GetPerfCounter();
+            if (count != 3 or pid == 0 or qpc <= 0) {
+              return 1;
+            }
+            Core.Print(sum);
+            return 0;
+          }
+          '@ | Set-Content -Path $cppSmokeSrc -Encoding utf8
+
+          $cppSmokeExe = Join-Path $artifactsDir 'win_cpp_interop.exe'
+          Write-Host '*** Building win_cpp_interop.exe from extracted toolchain'
+          & $carbonExe build --output="$cppSmokeExe" $cppSmokeSrc
+          Write-Host '*** Running win_cpp_interop.exe'
+          $cppSmokeOut = (& $cppSmokeExe | Out-String).Trim()
+          Write-Host "win_cpp_interop.exe output: $cppSmokeOut"
+          if ($cppSmokeOut -ne '42') {
+            throw "Unexpected win_cpp_interop.exe output: '$cppSmokeOut', expected '42'"
+          }
+
           Get-ChildItem $artifactsDir
 
       - name: Upload Windows executables
@@ -296,7 +416,16 @@ jobs:
           path: |
             ${{ runner.temp }}/carbon-windows-artifacts/hello_carbon.exe
             ${{ runner.temp }}/carbon-windows-artifacts/day1_part1.exe
-            ${{ runner.temp }}/carbon-windows-artifacts/carbon-busybox.exe
+            ${{ runner.temp }}/carbon-windows-artifacts/win_cpp_interop.exe
+
+      - name: Upload standalone Windows toolchain zip
+        if: steps.filter.outputs.has_code == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: carbon-toolchain-windows-x86_64
+          if-no-files-found: error
+          compression-level: 0
+          path: ${{ runner.temp }}/carbon-toolchain-zip/carbon_toolchain-*.zip
 
       - name: Shut down Bazel before saving cache
         id: shutdown-bazel

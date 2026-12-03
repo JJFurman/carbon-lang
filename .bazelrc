@@ -156,6 +156,10 @@ common:windows --repo_env=USE_CLANG_CL=1
 common:windows --repo_env=BAZEL_WIN32_WINNT=/D_WIN32_WINNT=0x0A00
 common:windows --enable_runfiles
 common:windows --features=shorten_virtual_includes --host_features=shorten_virtual_includes
+# Statically link the MSVC CRT (`/MT`) for host/toolchain binaries so packaged
+# Windows executables (`carbon-busybox.exe`, `carbon.exe`, LLVM tool launchers)
+# have no runtime dependency on `msvcp140.dll` or `vcruntime140.dll` versions.
+common:windows --features=static_link_msvcrt --host_features=static_link_msvcrt
 common:windows --cxxopt=/std:c++20 --host_cxxopt=/std:c++20
 common:windows --cxxopt=/Zc:__cplusplus --host_cxxopt=/Zc:__cplusplus
 common:windows --copt=/Zc:inline --host_copt=/Zc:inline
