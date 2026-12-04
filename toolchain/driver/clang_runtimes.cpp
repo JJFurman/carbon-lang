@@ -455,14 +455,17 @@ auto ClangArchiveRuntimesBuilder<Component>::CollectCflags()
         }
       }
       // Match libc++'s Windows MSVC CMake build configuration and Carbon's
-      // dynamic CRT (`/MD`) target policy.
+      // dynamic CRT (`/MD`) target policy, intentionally omitting
+      // `-D_CRT_STDIO_ISO_WIDE_SPECIFIERS`: UCRT's `<corecrt_stdio_config.h>`
+      // emits `/FAILIFMISMATCH:_CRT_STDIO_ISO_WIDE_SPECIFIERS=1` when defined,
+      // which breaks static linking against user code and third-party Windows
+      // `.lib`s compiled with the MSVC default (`0`).
       cflags.append({
           "-fms-runtime-lib=dll",
           "-D_ALLOW_MSC_VER_MISMATCH",
           "-D_ALLOW_ITERATOR_DEBUG_LEVEL_MISMATCH",
           "-D_CRTBLD",
           "-D_CRT_SECURE_NO_WARNINGS",
-          "-D_CRT_STDIO_ISO_WIDE_SPECIFIERS",
       });
     } else {
       llvm::append_range(cflags, RuntimesBuildInfo::LibcxxCopts);
