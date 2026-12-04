@@ -147,6 +147,13 @@ auto BuildClangInvocation(Diagnostics::Consumer& consumer,
   invocation->getLangOpts().Modules = true;
   invocation->getLangOpts().ModulesLocalVisibility = true;
 
+  // Disable delayed template parsing, which Clang enables by default on
+  // Windows MSVC targets prior to C++20. Carbon parses C++ imports
+  // incrementally inside per-header submodules and finalizes translation unit
+  // fragments without installing Clang's end-of-TU late template parser, so
+  // late-parsed template bodies cannot be instantiated.
+  invocation->getLangOpts().DelayedTemplateParsing = false;
+
   // Do not emit Clang's name and version as the creator of the output file.
   invocation->getCodeGenOpts().EmitVersionIdentMetadata = false;
   invocation->getCodeGenOpts().DiscardValueNames = false;
